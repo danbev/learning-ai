@@ -2639,7 +2639,7 @@ Then we finally come to the kernel launch:
            args.fusion.glu_limit,
            (const float *) args.fusion.x_scale,
            (const float *) args.fusion.gate_scale,
-           blocks_per_ne00_fd,
+           blocks_per_ne00_fd,                   // fast divisor for blocks_per
            args.nrows_x,
            args.ncols_dst,
            args.stride_row_x,
@@ -2658,25 +2658,22 @@ Then we finally come to the kernel launch:
            ntj_fd);
 ```
 ```console
-[Switching focus to CUDA kernel 0, grid 4, block (0,0,0), thread (0,0,0), device 0, sm 0, warp 0, lane 0]
-
 CUDA thread hit Breakpoint 2.2, mul_mat_q<(ggml_type)12, 8, false, (ggml_prec)30, false, false>
    <<<(32,1,1),(32,8,1)>>> (x=0x330401000 "",
     x_gate=0x0 <_INTERNAL_a1696bc1_11_quantize_cu_ba19f1fc::cudaTriggerProgrammaticLaunchCompletion()>,
     y=0x340000000,
     ids_dst=0x0 <_INTERNAL_a1696bc1_11_quantize_cu_ba19f1fc::cudaTriggerProgrammaticLaunchCompletion()>,
     tile_spec=0x0 <_INTERNAL_a1696bc1_11_quantize_cu_ba19f1fc::cudaTriggerProgrammaticLaunchCompletion()>,
-    dst=0x330d43000,
+    dst=0x330d23000,
     tmp_fixup=0x0 <_INTERNAL_a1696bc1_11_quantize_cu_ba19f1fc::cudaTriggerProgrammaticLaunchCompletion()>,
     y_scale=0x0 <_INTERNAL_a1696bc1_11_quantize_cu_ba19f1fc::cudaTriggerProgrammaticLaunchCompletion()>,
     glu_op=GGML_GLU_OP_REGLU, glu_limit=0,
     x_scale=0x0 <_INTERNAL_a1696bc1_11_quantize_cu_ba19f1fc::cudaTriggerProgrammaticLaunchCompletion()>,
     gate_scale=0x0 <_INTERNAL_a1696bc1_11_quantize_cu_ba19f1fc::cudaTriggerProgrammaticLaunchCompletion()>,
-    blocks_per_ne00=..., nrows_x=4096, ncols_dst=1, stride_row_x=16, ncols_y=1, stride_col_dst=4096,
-    channel_ratio=..., nchannels_y=..., stride_channel_x=65536, stride_channel_y=1152, stride_channel_dst=4096,
-    sample_ratio=..., nsamples_y=..., stride_sample_x=65536, stride_sample_y=1152, stride_sample_dst=4096, ntj=...)
+    blocks_per_ne00=..., nrows_x=4096, ncols_dst=8, stride_row_x=16, ncols_y=8, stride_col_dst=4096,
+    channel_ratio=..., nchannels_y=..., stride_channel_x=65536, stride_channel_y=9216, stride_channel_dst=32768,
+    sample_ratio=..., nsamples_y=..., stride_sample_x=65536, stride_sample_y=9216, stride_sample_dst=32768, ntj=...)
     at /home/danbev/work/llama.cpp/ggml/src/ggml-cuda/template-instances/../mmq.cuh:1153
-1153	    int kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
 ```
 So we have the following in the kernel code:
 ```c++
@@ -2684,28 +2681,896 @@ So we have the following in the kernel code:
     int kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
     int kbc_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
 ```
-Lets switch to a different block so that it is bit more interesting than block
-0:
+Recall that `blocks_per_ne00` is the number of quantization blocks in one row of
+x (ne00 is src0->ne[0]).
 ```console
-(cuda-gdb) p kbc
-$1 = 0
-(cuda-gdb) cuda block (1, 0, 0)
-[Switching focus to CUDA kernel 0, grid 2, block (1,0,0), thread (0,6,0), device 0, sm 1, warp 4, lane 0]
+(cuda-gdb) p blocks_per_ne00
+$35 = {x = 1, y = 4, z = 16}
+```
+This is an uint3 type and is the fastdiv struct. 
+```console
+    src0/x (weights)
+    0 [0          15]   // 16 q4_K superblocks.
+```
+
+Recall that the kernel is launched with a device memory pointer for the weights
+and the activations. How the kernel computes the output is entirely up to the
+kernel.  In our case this is a 4096x4096 for the weights/src0/x which are of
+type `q4_k`, and 4096x8 for the activations/src1/y which are of type `q8_1`.
+
+And dst is 4096x8 in f32. 
+
+So our 4096x4096, total element is 16777216, weight matrix is logically split
+into mini-matrices of size 128x256 which is 32768 values. So that is one cell
+and we have 16777216 / 32768 = 512 cells, 32 rows and 16 columns.
+
+The output is split into tiles, rows by it, colums by jt.
+
+```console
+     x/src0 (weights)                          y/src1 (activations)  C/dst (output) 4096 × 8
+     4096 x 4096                               4096 x 8              4096 x 8
+  kb0 →  0    1    2        15                 J = 8 cols (8 tokens)
+       ┌────┬────┬────┬───┬────┐               ┌────────┐            ┌────────┐
+it=0   │    │    │    │...│    │  rows 0..127  │        │ kb0=0      │        │ it=0
+       ├────┼────┼────┼───┼────┤               ├────────┤            ├────────┤
+it=1   │████│████│████│...│████│  rows 128..255│        │ kb0=1      │████████│ it=1 ← block 1
+       ├────┼────┼────┼───┼────┤               ├────────┤            ├────────┤
+ ...   │         ...           │               │  ...   │            │  ...   │
+       ├────┼────┼────┼───┼────┤               ├────────┤            ├────────┤
+it=31  │    │    │    │...│    │               │        │ kb0=15     │        │ it=31
+       └────┴────┴────┴───┴────┘               └────────┘            └────────┘
+       each cell: 128 rows × 256 K-values      each slice: 256 × 8
+
+it = 1, kb = 0
+     x cell (128x256)        y slice (256x8)  partial C (128x8)
+     0 [0    ...   255]      [0 ... 7]        0 [0 ... 7]
+     1 [0    ...   255]      [0 ... 7]   +=   1 [0 ... 7]
+             ...                ...               ...
+   127 [0    ...   255]  255 [0 ... 7]      127 [0 ... 7]
+```
+Block 1 owns row tile `it = 1` and computes:
+```
+C_tile(1) = Σ X[it=1, kb0] · Y[kb0]       for kb0 = 0..15
+            └─ 128×256 ─┘   └ 256×8 ┘    → 128×8 accumulated in registers
+```
+```console
+(cuda-gdb) cuda block(1,0,0)
+[Switching focus to CUDA kernel 1, grid 2, block (1,0,0), thread (1,0,0), device 0, sm 1, warp 2, lane 1]
 1153	    int kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z) / gridDim.x;
-(cuda-gdb) p kbc               
-$2 = 16
+(cuda-gdb) p kbc
+$18 = 16
 
 (cuda-gdb) p kbc_stop
-$3 = 32
-```
-Recall that each block owns exactly one tile:
-```console
-total units = nsamples * nchannels * ntj * nti * blocks_per_ne00
-            =        1   1           1     32     16
-            = 512
+$19 = 32
 
-blocks_per_ne00 = K / qk = 4096 / 256 = 16 (q4_K superblocks per row).
+(cuda-gdb) p kb0_start
+$23 = 0
+(cuda-gdb) p kb0_stop
+$24 = 16
 ```
+
+Not sure where to put this I needed to get my barings a bit. So we have a grid
+of 32 blocks:
+```console
+(cuda-gdb) p gridDim
+$66 = {x = 32, y = 1, z = 1}
+```
+And each of those thread blocks has:
+```console
+(cuda-gdb) p blockDim
+$63 = {x = 32, y = 8, z = 1}
+```
+That is each thread block has 32*8=256 threads. And since threads are grouped
+into warps of 32 threads we have 256/32=8 warps.
+
+```console
+cuda-gdb) info cuda threads block (1,0,0)
+  BlockIdx ThreadIdx To BlockIdx ThreadIdx Count                 PC                                                                                Filename  Line 
+Kernel 1
+*  (1,0,0)   (0,0,0) (1,0,0)  (31,0,0)    32 0x0000000325b81ac0 ggml-cuda/template-instances/mmq-load-tiles.cuh   768 
+   (1,0,0)   (0,1,0) (1,0,0)  (31,7,0)   224 0x0000000325b79e50 ggml-cuda/template-instances/mmq.cuh  1153 
+```
+So these are the threads for a block, block (1,0,0) in this case. We have 32+224
+threads which matches what we claimed above that we have 256 threads per block.
+
+```console
+(cuda-gdb) info cuda warps
+  Wp Active Lanes Mask Divergent Lanes Mask          Active PC Kernel BlockIdx First Active ThreadIdx 
+Device 0 SM 1
+   0        0xffffffff           0x00000000 0x0000000325b79e50      1  (1,0,0)                (0,2,0) 
+   1        0xffffffff           0x00000000 0x0000000325b79e50      1  (1,0,0)                (0,3,0) 
+   2        0xffffffff           0x00000000 0x0000000325b81ac0      1  (1,0,0)                (0,0,0) 
+   3        0xffffffff           0x00000000 0x0000000325b79e50      1  (1,0,0)                (0,1,0) 
+   4        0xffffffff           0x00000000 0x0000000325b79e50      1  (1,0,0)                (0,6,0) 
+   5        0xffffffff           0x00000000 0x0000000325b79e50      1  (1,0,0)                (0,7,0) 
+   6        0xffffffff           0x00000000 0x0000000325b79e50      1  (1,0,0)                (0,4,0) 
+   7        0xffffffff           0x00000000 0x0000000325b79e50      1  (1,0,0)                (0,5,0) 
+```
+
+The actual processing of a file is done by a separate kernel:
+```c++
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
+            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+             glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
+             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
+```
+All 256 threads in the block call `mul_mat_q_process_tile` with the same arguments.
+The all work on the same tile and inside that function the works is divided up
+threadIdx. 
+```c++
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion>
+static __device__ __forceinline__ void mul_mat_q_process_tile(
+        const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
+        const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+        const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
+        const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
+        const int stride_row_x, const int ncols_y, const int stride_col_dst,
+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop) {
+    ...
+    extern __shared__ int data_mul_mat_q[];
+    int * tile_y = data_mul_mat_q + J;
+    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+
+#define MMQ_TILE_NE_K 32
+#define MMQ_TILE_Y_K     (MMQ_TILE_NE_K + MMQ_TILE_NE_K / QI8_1)
+#define QI8_1 (QK8_1 / (4 * QR8_1))
+#define QI8_1 (32    / (4 * 1    ))
+#define QI8_1 8
+#define QR8_1 1
+#define QK8_1 32
+
+#define MMQ_TILE_Y_K     (MMQ_TILE_NE_K + MMQ_TILE_NE_K / QI8_1)
+                             32         +    32         /  8
+                             32         +    4
+                             36
+#define MMQ_TILE_Y_K     36
+
+(cuda-gdb) p blockDim
+$115 = {x = 32, y = 8, z = 1}
+            ↑       ↑
+        warpsize   nwarps
+```
+Now, shared memory can be static or dynamic. In this case it is using `extern`
+so this is dynamic and the size of `data_mul_mat_q` is set at kernel launch time
+by teh kernel configuration parameter (the last one), `nbytes_shared`. This is
+just a pointer to a chunk of memory in the shared memory area (on chip). And
+from this we will use different parts for different things. One thing to note
+is that we don't actually specify this parameter for `mul_mat_q_process_tile`
+but the kernel that calls it does, which is `mul_mat_q`. When is gets launched
+it gets a block of shared memory:
+```c++
+    extern __shared__ int ids_dst_shared[]; // Stored at beginning of shared memory.
+```
+```console
+(cuda-gdb) p ids_dst[0]
+$97 = 0
+(cuda-gdb) p ids_dst[1]
+$98 = 1
+(cuda-gdb) p ids_dst[2]
+$99 = 2
+(cuda-gdb) p ids_dst[3]
+$100 = 3
+(cuda-gdb) p ids_dst[4]
+$101 = 4
+(cuda-gdb) p ids_dst[5] 
+$102 = 5
+(cuda-gdb) p ids_dst[6]
+$103 = 6
+(cuda-gdb) p ids_dst[7]
+$104 = 7
+```
+Declaring multiple `extern __shared_` arrays in a kernel, including ones
+declared in functions it calls all refer to the same address which is the start
+of the dynamic shared memory.
+```console
+(cuda-gdb) p ids_dst
+$106 = (const @generic int * @register) 0xfffe00000400
+(cuda-gdb) p data_mul_mat_q
+$107 = 0x400 
+
+```
+They are different types but have the same address.
+
+```console
+(cuda-gdb) p tile_y - ids_dst
+$108 = 8
+```
+This will old a piece of y (src1/activations).
+
+```console
+(cuda-gdb) p tile_x - ids_dst
+$109 = 520
+```
+And this will hold one piece of x (src0/weights). And this has to come after
+`tile_y` so that is why we create the pointer like this:
+```c++
+    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+```
+```console
+(cuda-gdb) p tile_x - tile_y
+$116 = 512
+```
+This give us a shared memory region, something like this:
+```console
+ids_dst    tile_y                        tile_x
++-------+----------------+---------+-----------------------------+
+|8 ints |288 ints y data |244 pad  |x cell: weights row 128...255|
+|(0..7) |(8 cols * 36)   |         |K range of current kb0       |
++-------+----------------+---------+-----------------------------+
+offset 0 8               296       520                           nbytes_shared
+```
+
+Next we ware going to load the x tile which is done by calling a function
+named `load_tiles` and the y tile is loaded afterwards using a plain loop. This
+was not obvious to my but the reason is that x (the weights) and y (the activations)
+come in very different shapes. The weights are still in their original quantization
+type which is `q4_K` here, but MMQ can handles many different types and each
+has its own block layout, like different block sized, different packing of the
+quant bits, different scales and mins. The goal here is to get the weights into
+shared memory in the layout that `vec_dot` expects.
+```c++
+    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_tiles() {
+    return ggml_cuda_mmq_get_util_funcs<type, J, fallback, prec_src1, has_fusion>().load_tiles;
+}
+// Notice the .loadtiles as the end as it is easy to miss.
+
+typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x,
+     const char * __restrict__ x_gate, int * x_tile, const int kbx0, const int i_max, const int stride);
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
+    static_assert(!has_fusion || ggml_cuda_mmq_fusion_supported(type), "no fused loader for this type");
+    if (!ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma_data_layout()) {
+        switch (type) {
+            ...
+            case GGML_TYPE_Q4_K:
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_Q4_K_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback, false>,
+                    ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a<type, J, fallback>,
+                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
+                ....
+
+// TODO remove this struct and use ggml_cuda_mmq_sram_layout instead.
+struct ggml_cuda_mmq_util_funcs {
+    int              vdr;
+    ggml_cuda_mmq_load_tiles_t load_tiles;
+    ggml_cuda_mmq_vec_dot_t    vec_dot;
+    ggml_cuda_mmq_write_back_t write_back;
+
+    constexpr __host__ __device__ ggml_cuda_mmq_util_funcs(
+            int vdr, ggml_cuda_mmq_load_tiles_t load_tiles, ggml_cuda_mmq_vec_dot_t vec_dot, ggml_cuda_mmq_write_back_t write_back) :
+        vdr(vdr), load_tiles(load_tiles), vec_dot(vec_dot), write_back(write_back) {}
+};
+```
+So in our case the following `load_tiles` will be called:
+```c++
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_K(
+        const char * __restrict__ x,
+        const char * __restrict__ x_gate,
+        int * __restrict__ x_tile,
+        const int kbx0,
+        const int i_max,
+        const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    ...
+}
+```
+```console
+(cuda-gdb) p kbx0
+$125 = 2048
+
+(cuda-gdb) p stride
+$124 = 16              // superblocks per row
+
+(cuda-gdb) p x_tile
+$126 = (@generic int * @register) 0xfffe00000c20
+```
+
+```c++
+
+    constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+
+    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+```
+```c++
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_K(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    ...
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+```
+The above loop will iterate until I is reached which is 128, the number of rows
+in the tile. And the steps size will be 8 (nrows*nwarps (1*8)). And 128/8=16 so
+will iterate 16 times. Now remember we have 8 warps running and each one will
+load one row, so together one iteration will cover 8 rows. And all 16 will cover
+all 128 rows of the x/src0/weights mini-matrix:
+```console
+             x tile (128x256)
+     0 [0    ...   255]
+     1 [0    ...   255]
+             ...
+   127 [0    ...   255]
+```
+Next we have:
+```c++
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+```
+So warp 0 will work on:
+```console
+warp y = 0: i=0   i=8   i=16 ... i=120
+warp y = 1: i=1   i=9   i=17 ... i=121
+...
+warp y = 7: i=7   i=15  i=23 ... i=127
+```
+All 32 thread of warp 0 will work on row 0:
+```console
+warp y=0, row i=0:
+lane 0 -> qs bytes 0..3             |
+lane 1 -> qs bytes 4..8             |  contiguous bytes
+...                                 |
+lane 31-> qs bytes 124..127         ↓
+```
+
+```c++
+        const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
+        // The following will extract the raw quantized data from the superblocks
+        // qs array, read as one int. That means 8 packed 4-bit quants.
+        // int is 32 bits so we can pack 8 into one. Nothing has been unpacked yet.
+        // the b4 means it can assume 4-byte alighment and do a 32-bit load
+        const int qs0 = get_int_b4(bxi->qs, txi);
+
+        // This is writing the f
+        x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
+        x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 8] = (qs0 >> 4) & 0x0F0F0F0F;
+```
+Lets take a look at this bit pattern
+```console
+0x0F0F0F0F 32 bits:
+0000 1111 0000 1111 0000 1111 0000 1111
+```
+So we can view these as 4 separate small masks which keep the low 4 bits.
+```console
+(cuda-gdb) p /x qs0
+$168 = 0x3280d913
+```
+The 4 bytes of qs0 (GPU is little-endian, so byte 0 is the lowest address in
+memory, `x/4xb &bxi->qs[4*txi]` shows them as `13 d9 80 32`):
+```console
+           byte 3     byte 2     byte 1     byte 0
+           32         80         d9         13
+qs0        0011 0010  1000 0000  1101 1001  0001 0011     (32 80 d9 13)
+```
+
+Low nibbles, line 779 `(qs0 >> 0) & 0x0F0F0F0F`:
+```console
+qs0        0011 0010  1000 0000  1101 1001  0001 0011     (32 80 d9 13)
+mask       0000 1111  0000 1111  0000 1111  0000 1111     (0F 0F 0F 0F)
+result     0000 0010  0000 0000  0000 1001  0000 0011     (02 00 09 03) = 0x02000903
+```
+Each byte keeps its low nibble, the high nibble is cleared. So we get 4 quants
+each in its own byte: 3, 9, 0, 2 (byte 0 first).
+
+High nibbles, line 780 `(qs0 >> 4) & 0x0F0F0F0F`:
+```console
+qs0        0011 0010  1000 0000  1101 1001  0001 0011     (32 80 d9 13)
+qs0 >> 4   0000 0011  0010 1000  0000 1101  1001 0001     (03 28 0d 91)
+mask       0000 1111  0000 1111  0000 1111  0000 1111     (0F 0F 0F 0F)
+result     0000 0011  0000 1000  0000 1101  0000 0001     (03 08 0d 01) = 0x03080d01
+```
+The shift moves each byte's high nibble down into its low nibble position. But
+the shift is over the whole int, not per byte, so each byte also picks up the
+low nibble of the byte above it in its top 4 bits (for example byte 0 becomes
+`91`, where the `9` came from byte 1's `d9`). The mask clears that leftover,
+leaving only the high nibbles: 1, 13, 8, 3 (byte 0 first).
+
+So one int of 8 packed 4-bit quants becomes two ints of 4 byte sized quants:
+```console
+qs0 = 32 80 d9 13
+line 779 -> 0x02000903   low nibbles  -> x_qs[... + 0]
+line 780 -> 0x03080d01   high nibbles -> x_qs[... + 8]
+```
+This can be verified in cuda-gdb:
+```console
+(cuda-gdb) p/t qs0
+(cuda-gdb) p/x (qs0 >> 0) & 0x0F0F0F0F
+(cuda-gdb) p /x qs0 & 0x0F0F0F0F
+$174 = 0x2000903
+
+(cuda-gdb) p/x (qs0 >> 4) & 0x0F0F0F0F
+(cuda-gdb) p /x (qs0 >> 4) & 0x0F0F0F0F
+$175 = 0x3080d01
+```
+So at this point we have written the quants to share memory. So each row of
+`tile_x` as its 256 quants in ints 0..63, as bytes holding 0..15. But these are
+just integers on their own and they don't represent weights yet, for that we
+need a second loop and this is where `x_dm` comes into play. The 'd' stands for
+delta, the scale, and 'm' stand for min. A `q4_K` weight can be dequantized as:
+```console
+w = d * sc_j * q - dmin * m_j
+
+q = the 4-bit quant (0..15)
+j = which 32-value sub block
+```
+
+Next we have:
+```c++
+#define MMQ_TILE_NE_K 32
+
+    // this x_dm is actually earlier in the code but adding it here as well.
+    half2 * x_dm = (half2 *) (x_qs + 2*MMQ_TILE_NE_K);
+    //half2 * x_dm = (half2 *) (x_qs + 64)
+```
+So `x_dm` is a pointer of type half2 (two 16-bit floats half, fp16 packed) and
+it points to the start of `x_qs` + 64 ints so 256 bytes, so right after row
+0's quants.
+```console
+(cuda-gdb) ptype x_dm
+type = @generic struct __half2 {
+    @generic __half x;    // holds d * sc_j
+    @generic __half y;    // -dim * m_j
+} * @register
+```
+
+```c++
+    ...
+    for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
+        int i = (i0 + threadIdx.y*rows_per_warp + threadIdx.x/2) % I;
+        {
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            // this is a pointer into global memory (the original weights) and
+            // points to a 144-byte block_q4_K superblock
+            // bxi is the super block for row i.
+            const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
+
+            const int * scales = (const int *) bxi->scales;
+            // which half of the scales that this thread should handle
+            const int ksc = threadIdx.x % 2;
+
+            const int sc32 = unpack_scales_q45_K(scales, ksc + 0);
+```
+
+Lets just recall how this type `Q4_K` is stored. This is a super-block structure
+which contains 256 weights. And is it divided into sub-blocks, 8 of them each
+with 32 weights in them. Each sub-block has its own scale an min value which are
+also quantized and stored in the struct. Do we have `d` and `d_min` which are
+the delta and the min for the quantized scales/min of the blocks. These quantized
+values are stored in scales.
+
+```console
++-------------------------------------------------------------------------+
+|   s0   |    s1   |   s2   |  s3    |  s4    |  s5   |   s6   |    s7    |
++-------------------------------------------------------------------------+
+0       31         63                                          224        255
+
+d   : FP16
+d_m : FP16
+
+Sub-block (s0 for example):
++-------------------------------------------------------------------------+
+|w0|w1|w2|...                                                     |w30|w31|
++-------------------------------------------------------------------------+
+0                                                                          31
+
+s_0_d  : 6 bits
+s_0_m  : 6 bits
+```
+All the quantized weights (all 256) are stored in qs[128].
+
+Each sub-block scale (d) and min (m) are each stored as 6 bits and we have 8
+sub-blocks, so 48 scales, and 48 mins, in total 96 bits, which are stored as
+bytes becomes 96/8=12:
+```console
+scales[12]
+```
+So these are stored as 12 bytes and we can imaging them grouped into 4 bytes:
+```console
+scales[0..3] 4 bytes:
+
+         b7 b6  b5  b4 b3 b2 b1 b0
+s_0_b_0  [0  0][ 0  0  0  0  0  0]
+                 s_0_d 6 bits
+
+s_0_b_1  [0  0][ 0  0  0  0  0  0]
+                 s_1_d 6 bits
+
+s_0_b_2  [0  0][ 0  0  0  0  0  0]
+                 s_2_d 6 bits
+
+s_0_b_3  [0  0][ 0  0  0  0  0  0]
+                 s_3_d 6 bits
+
+scales[4..7] 4 bytes:
+
+         b7 b6  b5  b4 b3 b2 b1 b0
+s_1_b_0  [0  0][ 0  0  0  0  0  0]
+                 s_0_m 6 bits
+
+s_1_b_1  [0  0][ 0  0  0  0  0  0]
+                 s_1_m 6 bits
+
+s_1_b_2  [0  0][ 0  0  0  0  0  0]
+                 s_2_m 6 bits
+
+s_1_b_3  [0  0][ 0  0  0  0  0  0]
+                 s_3_m 6 bits
+
+scales[8..11] 4 bytes:
+
+          b7 b6  b5  b4 b3 b2 b1 b0
+s_2_b_0  [0  0  0  0][0  0  0  0]    2 top bits of s go into s_0_b_0
+          s_4_m        s_4_d         2 top bits of m go into s_1_b_0
+
+s_2_b_1  [0  0  0  0][0  0  0  0]    2 top bits go into s_0_b_1
+           s_5_m        s_5_d        2 top bits go into s_1_b_1
+
+s_2_b_2  [0  0  0  0][0  0  0  0]    2 top bits go into s_0_b_2
+           s_6_m        s_6_d        2 top bits go into s_1_b_2
+
+s_2_b_3  [0  0  0  0][0  0  0  0]    2 top bits go into s_0_b_3
+           s_7_m        s_7_d        2 top bits go into s_1_b_3
+```
+One alternative would be to pack these values back to back accross the 12 bytes
+```console
+Byte 0:   [ s0_d   (6b)][s1_d lo (2b)]
+Byte 1:   [s1_d hi (4b)][s2_d lo (4b)]
+Byte 2:   [s2_d hi (2b)][  s3_d  (6b)]
+```
+This would require multiple different bit shifts and masks which prevents us
+from computing them using only one vector instruction.
+In ggml we would instead cast &scales[0] to an `uint32_t *`, and recall from
+above that is 4 bytes. We could treat this 32b-bit integer as 4 8 bit lanes
+```console
+    uint32_t utmp[4];
+    memcpy(utmp, x[i].scales, 12);
+
+                 lane 3 (bits 31..24)  lane 2 (bits 23..16)    lane 1 (bits 15..8)  lane 0 (bits 7..0)
+               +---------------------+----------------------+----------------------+----------------------+
+utmp[0] (0..3) |        s_0_b_3      |        s_0_b_2       |        s_0_b_1       |        s_0_b_0       |
+               |[s_7_d hi] | [s_3_d] |[s_6_d hi] | [s_2_d]  |[s_5_d hi] | [s_1_d]  | [s_4_d hi] | [s_0_d] |
+               +---------------------+----------------------+----------------------+----------------------+
+utmp[1] (4..7) |        s_1_b_3      |        s_1_b_2       |        s_1_b_1       |        s_1_b_0       |
+               |[s_7_m hi] | [s_3_m] |[s_6_m hi] | [s_2_m]  |[s_5_m hi] | [s_1_m]  | [s_4_m hi] | [s_0_m] |
+               +-----------------------+--------------------+----------------------+----------------------+
+utmp[2] (8..11)|        s_2_b_3      |        s_2_b_2       |        s_2_b_1       |        s_2_b_0       |
+               |[s_7_m lo]|[s_7_d lo]|[s_6_m lo]|[s_6_d lo] |[s_5_m lo]|[s_5_d lo] |[s_4_m lo]|[s_4_d lo] |
+               +-----------------------+-----------------------+-----------------------+------------------+
+```
+Look at lane 0 (vertically) we have all the 6 scales for `s_0_b_0`, and `s_4_d hi`
+2 bits in utmp[0]. And in utmp[1] we have, again looking only at lane 0,
+all 6 bit of `s_0_m` (the min), and the top bits for `s_4_m`.
+And utmp[2] holds `s_4_m lo` (nibble) and `s_4_d lo` (nibble).
+
+So we have every piece required to reconstruct sub-blocks 0 and 4 in lane 0.
+Every piece of sub-blocks 1 and 5 are in lane 1. Every piece of sub-block 2 and
+6 in lane 2 and finally every sub-block of 3 and 7 in lane 3.
+
+If we want to get `s_0_d`, `s_1_d`, `s_2_d`, `s_3_d` all at once we can do:
+```console
+utmp[0] & 0x3f3f3f3f           (001111 in every lane)
+```
+If we want to get `s_4_d`, `s_5_d`, `s_6_d`, `s_7_d` all at once we can do:
+```console
+utmp[2] & 0x0f0f0f0f  (00001111 in every lane)
+[s_7_m lo]|[s_7_d lo]|[s_6_m lo]|[s_6_d lo] |[s_5_m lo]|[s_5_d lo] |[s_4_m lo]|[s_4_d lo]
+               ↓                    ↓                      ↓                     ↓
+           [s_7_d lo]            [s_6_d lo]             [s_5_d lo]             [s_4_d lo]
+
+utmp[0] >> 6
+   2        6         2        6        2         6         2        6
+[s_7_d hi][s_3_d]  [s_6_d hi][s_2_d]  [s_5_d hi][s_1_d]  [s_4_d hi][s_0_d]
+               ↓
+    [s_7_d hi] [s_6_d hi] [s_5_d hi] [s_4_d hi]
+
+Since we just right shifted all values we have to mask out all but the lowest
+two:
+[s_7_d hi] [s_6_d hi] [s_5_d hi] [s_4_d hi] & 0x03030303 (000011)
+Then we left shift by 4 to move them back into bits 5..4
+[s_7_d hi] [s_6_d hi] [s_5_d hi] [s_4_d hi] << 4
+
+Then we can | them together:
+[s_7_d hi] [s_6_d hi] [s_5_d hi] [s_4_d hi] | [s_7_d lo][s_6_d lo][s_5_d lo][s_4_d lo]
+          ↓
+[s_7_d | s_6_d | s_5_d | s_4_d]
+```
+
+In the ggml-cuda backend this unpacking look like this:
+```c++
+            const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
+
+            const int * scales = (const int *) bxi->scales;
+            // half of the sub-blocks will have 0 for ksc and half 1.
+            const int ksc = threadIdx.x % 2;
+
+            // here we are passing in ksc=0 or ksc=1 depending ksc, this is
+            // passed to unpack_scales_q45_K which also has a parameter named
+            // ksc which 
+            const int sc32 = unpack_scales_q45_K(scales, ksc + 0);
+            const int  m32 = unpack_scales_q45_K(scales, ksc + 2);
+
+            // we got 32 bit ints above but we want to address each byte so
+            // we cast to uint8_t pointers.
+            const uint8_t * sc8 = (const uint8_t *) &sc32;
+            const uint8_t *  m8 = (const uint8_t *)  &m32;
+
+            const half2 dm = bxi->dm * make_half2(1.0f, -1.0f);
+
+    #pragma unroll
+            for (int l = 0; l < int(sizeof(int)); ++l) {
+                x_dm[i*sram_stride + sizeof(int)*ksc + l] = dm*make_half2(sc8[l], m8[l]);
+            }
+        }
+```
+```c++
+// 45 means this is shared by q4_K and q5_K which both pack their 12-byte scales
+// the same way.
+static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, const int ksc) {
+    // scale arrangement after the following two lines:
+    //   - ksc == 0: sc0, sc1, sc2, sc3
+    //   - ksc == 1: sc4, sc5, sc6, sc7
+    //   - ksc == 2:  m0,  m1,  m2,  m3
+    //   - ksc == 3:  m4,  m5,  m6,  m7
+    return ((scales[(ksc%2) + (ksc!=0)] >> (4 * (ksc & (ksc/2)))) & 0x0F0F0F0F) | // lower 4 bits
+           ((scales[ksc/2]              >> (2 * (ksc % 2)))       & 0x30303030);  // upper 2 bits
+}
+```
+```c++
+ksc=0
+    return ((scales[0] >> 0)) & 0x0F0F0F0F) | // lower 4 bits
+           ((scales[0] >> 0)) & 0x30303030;  // upper 2 bits
+
+    return scales[0] & 0x0F0F0F0F) | scales[0] & 0x30303030;
+    return scales[0] & (0x0F0F0F0F | 0x30303030);
+    0x0F   0000 1111
+    0x30 | 0011 0000
+         = 0011 1111 = 0x3F
+```
+So this is in fact doing the same that we went through above:
+```console
+If we want to get `s_0_d`, `s_1_d`, `s_2_d`, `s_3_d` all at once we can do:
+utmp[0] & 0x3f3f3f3f           (001111 in every lane)
+```
+
+Now the same for kcs=2
+```console
+ksc=2
+    return ((scales[1] >> 0 & 0x0F0F0F0F) | // lower 4 bits
+           ((scales[1] >> 0   & 0x30303030);  // upper 2 bits
+
+    return scales[1] & 0x3F3F3F3F);
+```
+And this is returning the min values from scales[1].
+
+And recall that bxi->dm is the superblocks scale par which are the first 4 bytes
+of the 144 byte block_q4_K:
+```console
+block_q4_K (144 bytes)
++----------+-------------+------------------+
+| dm (4)   | scales (12) | qs (128          |
++----------+-------------+------------------+
+half2:
+.x = d         fp16 scales the 6-bit sc_j
+.y = dmin      fp16 csales the 6-bit m_j
+```
+Next we have the following "loop" but it will be unrolled so just 4 straight
+stores into shared memory.
+And up until this point we have been preparing to dequantize the sub-block
+scales and mins, and we use `dm` which contains the delta and delta min for that
+quantization. This is done below with `dm * make_half2(sc8[l], m8[l])`.
+And recall that dm is of type `__half2` which is a CUDA type defined in
+`/usr/local/cuda-13.0/targets/sbsa-linux/include/cuda_fp16.hpp`:
+```c++
+__CUDA_HOSTDEVICE__ __CUDA_FP16_FORCEINLINE__ __half2 operator*(const __half2 &lh, const __half2 &rh) { return __hmul2(lh, rh); }
+
+__CUDA_HOSTDEVICE_FP16_DECL__ __half2 __hmul2(const __half2 a, const __half2 b)
+{
+NV_IF_ELSE_TARGET(NV_PROVIDES_SM_53,
+    __BINARY_OP_HALF2_MACRO(mul)
+,
+    __half2 val;
+    val.x = __hmul(a.x, b.x);
+    val.y = __hmul(a.y, b.y);
+    return val;
+)
+}
+```
+```c++
+    #pragma unroll
+            for (int l = 0; l < int(sizeof(int)); ++l) {
+                x_dm[i*sram_stride + sizeof(int)*ksc + l] = dm*make_half2(sc8[l], m8[l]);
+            }
+```
+```console
+(cuda-gdb) p dm
+$2 = {x = 0.0021, y = -0.015511}
+
+dm * make_half2(sc8[l], m8[l])
+= (d, -dmin) * (sc_j, m_j)
+= (d * sc_j, -dmin * m_j)   <- one HMUL2 instruction
+```
+So after this we have dequatized the sub-block scales and min values. The quant
+values, in q, won't be dequantized instead the actual multiplication will done
+on the quantizied weight values, so that part is done in integer multiplication
+using int8 * int8 tensor core MMA.
+
+So that is the last thing that happens in our case for in `load_tiles`, there
+are other paths (else blocks) for non-tensor cores like DP4A. But for us this
+will return to `mul_mat_q_process_tile`:
+```c++
+    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+        {
+            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                tile_y[l] = by0[l];
+            }
+        }
+```
+The block above will copy one half of the y tile from global memory into `tile_y`.
+And we don't need any unpacking as `quantize_mmq_q8_1` already wrote y in exactly
+the layout required. A `block_q8_1_mmq` is 144 bytes, 36 ints which is what
+`MMQ_TILE_Y_K` is equal to.
+
+Also notice that we are doing this in a loop, and for each iteration we are
+loading the weights (tile_x using load_tiles)
+
+Recall that this is what we are doing, we are doing a min-matrix multiplication.
+And I don't think I was explicit about this before when looking at `tile_x` but
+this copying from global memory to shared memory is done in two steps. We have
+256 threads and they all split the copy between them just like in `load_tiles`.
+```console
+it = 1, kb = 0
+     x cell (128x256)        y slice (256x8)  partial C (128x8)
+     0 [0    ...   255]      [0 ... 7]        0 [0 ... 7]
+     1 [0    ...   255]      [0 ... 7]   +=   1 [0 ... 7]
+             ...                ...               ...
+   127 [0    ...   255]  255 [0 ... 7]      127 [0 ... 7]
+
+     128  * 256             256 * 8              128 * 8
+     rows * K                 K * cols          rows * cols
+
+C[i][j] = Σ_{k=0..255} x[i][k] * y[k][j]
+```
+So to be clear as I found this a bit confusing when stepping through it, we
+first load the x tile which will be in shared memory. Each x value is used
+8 times and each y value 128 times.
+x is a `q4_K` superblock which has 256 K values (one dm + one scales[12] for all 256)
+y is a `block_q8_1_mmq` which has 128 K values (36 ints: 4 * half2(d, s) + 128 int8)
+The kb0 loop steps one x block, that is 256 K at a time but the y block is only
+128. We can't load half of a `q4_K` superblock because its dm and scales belong
+to the entire 256 block of values. One y only covers 128 K so we need to y blocks
+to match one x cell. Only the y copy is done in two steps. x is loaded whole by
+`load_tiles`.
+
+```console
+Part 1:
+     x cell (128x256)        y slice (128*8)
+     0 [0 ...  127]      [0...7]
+     1 [0 ...  127]      [0...7]
+          ...              ...
+   127 [0 ...  127]  127 [0...7]
+
+
+Part 2:
+     x cell (128x256)        y slice (128*8)
+     0 [128 ... 255]      [0...7]
+     1 [128 ... 255]      [0...7]
+            ...             ...
+   127 [128 ... 255]  127 [0...7]
+
+```
+In the source this is done by having two loops for loading a y block, the first
+one being:
+```c++
+            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                tile_y[l] = by0[l];
+            }
+        }
+
+        __syncthreads();
+
+        vec_dot(tile_x, tile_y, sum, 0);
+```
+Notice that this passes in 0 as the offset into `tile_x` row in ints. And for
+the second call we pass in 32 (32 ints = 128 quants which means the second
+half of `tile_x`:
+```c++
+        __syncthreads();
+
+        {
+            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                tile_y[l] = by0[l];
+            }
+        }
+
+        __syncthreads();
+
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        //                           32
+
+```
+Now, `tile_y` is Jx36 ints per half. For J=8 this is only 1.1KB, but the same
+code runs with J up to 128 (when we have large batches), where loading y one
+block at a time saves about 18 KB of shared mem per block.
+
+So lets look at `vec_dot` now:
+```c++
+template <ggml_type type, int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
+        const int * __restrict__ x,
+        const int * __restrict__ y,
+        float * __restrict__ sum,
+        const int k00) {
+    ...
+
+    tile_A   A[ntx][MMQ_TILE_NE_K/QI8_1];
+    float2 dmA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/QI8_1];
+```
+tile is defined in mma.cuh:
+```c++
+    template <int I_, int J_, typename T, data_layout ds_=DATA_LAYOUT_I_MAJOR>
+    struct tile {};
+```
+A tile is a small IxJ matrix that is spread accross 32 lanes of a warp.
+
+```console
+(cuda-gdb) ptype A
+type = @local struct tile<16, 8, int, ggml_cuda_mma::DATA_LAYOUT_I_MAJOR> {
+    @local int x[4];
+} [1][4]
+(cuda-gdb) p A    
+$17 = {{{x = {0, 0, 0, 0}}, {x = {0, 0, 0, 0}}, {x = {0, 0, 0, 0}}, {x = {0, 0, 0, 0}}}}
+```
+
+__wip__
+
+One work unit (one step of kbc) is one term of that sum. With jt = zt = wt = 0,
+`kbc = it·16 + kb0`, so block 1's range [16, 32) is exactly the highlighted row
+strip swept left to right along K.
+
+Note: J = 8 is the tile width (template parameter). In this launch
+`ncols_dst = 8`, so all 8 columns hold real tokens and `ntj = 1` (one column
+tile). The `batch` test launches mul_mat_q twice, first with n=8 then with n=1,
+and both use the same grid `(32,1,1)` x `(32,8,1)` and J = 8. With n=1 only one
+of the 8 columns holds a real token, but the K reduction order is identical.
+
+In our case we don't have any outer dimensions, no `ne[2]` (attention heads) or
+`ne[3]` (batches?). So we can simplify this to the mini-matrix tile that this
+thread block is going to compute in cooperation:
+```console
+(cuda-gdb) p $total_kbc = (ntj.z * ((nrows_x + 127)/128) * blocks_per_ne00.z)                               
+$27 = 512
+
+(cuda-gdb) p ntj
+$29 = {x = 1, y = 0, z = 1}
+
+(cuda-gdb) p nrows_x
+$30 = 4096
+
+(cuda-gdb) p blocks_per_ne00
+$31 = {x = 1, y = 4, z = 16}
+```
+
+`kbc` stands for k block continous and is an index into the thread block array.
 ```console
 (cuda-gdb) cuda block (31,0,0) 
 [Switching focus to CUDA kernel 0, grid 2, block (31,0,0), thread (0,6,0), device 0, sm 31, warp 7, lane 0]
@@ -2715,6 +3580,8 @@ $24 = 496
 (cuda-gdb) p kbc + 16
 $25 = 512
 ```
+So our for block 31 we our index is 496.
+
 
 __wip__
 
