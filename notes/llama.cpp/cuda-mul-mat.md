@@ -1204,12 +1204,31 @@ $19 = {4096, 16, 1, 1}
 ```
 
 
-### ???
+### batch-invariance walk through
 For this session I'm stepping through a test in test-backend-ops which I started
 using the following options:
 ```console
-gdb --args ${build_dir}/bin/${cmd} batch -b CUDA0 -o 'MUL_MAT(type_a=q4_K,m=4096,k=4096,n=8)'
+cuda-gdb -x cuda.gdb --args ${build_dir}/bin/${cmd} batch -b CUDA0 -o 'MUL_MAT(type_a=q4_K,m=4096,k=4096,n=8)'
 ```
+And my cuda.gdb looks like this:
+```console
+set breakpoint pending on
+set pagination off
+set cuda kernel_events application
+break mul_mat_q
+
+# mul_mat_q
+break mmq.cuh:1153
+
+# vec_dot
+break mmq.cuh:990
+
+run
+```
+I had some issue with actually stepping into kernels in cuda-gdb and found using
+a gdb command file (-x) to be the most reliable way.
+
+
 And I'm setting an initial breakpoint in `ggml_cuda_mul_mat_q` (quantized):
 ```c++
 void ggml_cuda_mul_mat_q(
@@ -3445,16 +3464,22 @@ C[i][j] = Σ_{k=0..255} x[i][k] * y[k][j]
 So to be clear as I found this a bit confusing when stepping through it, we
 first load the x tile which will be in shared memory. Each x value is used
 8 times and each y value 128 times.
-x is a `q4_K` superblock which has 256 K values (one dm + one scales[12] for all 256)
-y is a `block_q8_1_mmq` which has 128 K values (36 ints: 4 * half2(d, s) + 128 int8)
+
+x is a `q4_K` superblock which has 256 K values (one dm + one scales[12] for
+all 256).
+y is a `block_q8_1_mmq` which has 128 K values (36 ints: 4 * half2(d, s) + 128
+int8)
+
 The kb0 loop steps one x block, that is 256 K at a time but the y block is only
 128. We can't load half of a `q4_K` superblock because its dm and scales belong
-to the entire 256 block of values. One y only covers 128 K so we need to y blocks
-to match one x cell. Only the y copy is done in two steps. x is loaded whole by
-`load_tiles`.
+to the entire 256 block of values. One y only covers 128 K so we need to y
+blocks to match one x cell. Only the y copy is done in two steps. x is loaded
+whole by `load_tiles` and will be in shared memory already.
 
+So we are going to first load a y tile and then call `vec_dot` to compute the
+first part and then load another y tile and call `vec_dot` again:
 ```console
-Part 1:
+Computation 1:
      x cell (128x256)        y slice (128*8)
      0 [0 ...  127]      [0...7]
      1 [0 ...  127]      [0...7]
@@ -3462,7 +3487,7 @@ Part 1:
    127 [0 ...  127]  127 [0...7]
 
 
-Part 2:
+Computation 2:
      x cell (128x256)        y slice (128*8)
      0 [128 ... 255]      [0...7]
      1 [128 ... 255]      [0...7]
@@ -3521,10 +3546,80 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
         float * __restrict__ sum,
         const int k00) {
     ...
+    typedef tile<16,  8, int> tile_A;
+    typedef tile< 8,  8, int> tile_B;
+    typedef tile<16,  8, int> tile_C;
+
+    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+```
+Now because there are constexpr the compiler evaluates that are compile tile
+and puts the result into the instructions as a constant so we can call this
+function, nor can we print the value:
+```c++
+static constexpr __host__ __device__ int ggml_cuda_mmq_get_sram_stride(ggml_cuda_mmq_sram_layout sram_layout) {
+    switch (sram_layout) {
+```
+But here is also a host function of ggml_cuda_mmq_get_sram_stride which we can
+access by switching to a host thread:
+```console
+(cuda-gdb) p ggml_cuda_mmq_get_sram_stride(GGML_TYPE_Q4_K, 8, false, 1210, GGML_PREC_Q8)
+$11 = 76
+```
+
+For rows_per_warp there is no host function:
+```c++
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
+```
+But perhaps easier is to call the `ggml_cuda_mmq_get_config`
+```console
+(cuda-gdb) set print pretty
+(cuda-gdb) p ggml_cuda_mmq_get_config(GGML_TYPE_Q4_K, 8, false, ggml_cuda_info().devices[0].cc, GGML_PREC_Q8)
+$15 = {
+  type = GGML_TYPE_Q4_K,
+  nthreads = 256,
+  occupancy = 1,
+  I = 128,
+  J = 8,
+  sram_layout = GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1,
+  K_vram = 256,
+  stream_k = true,
+  fallback = false
+}
+```
+
+```c++
+    constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
+```
+So see the template valutes we can inspect the function signature:
+```console
+(cuda-gdb) f
+#0  _INTERNAL_58f40915_20_mmq_instance_q4_k_cu_48bce09d_2879684::ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<(ggml_type)12, 8, false> (x=0xfffe00000c20, y=0xfffe00000420, sum=0xfffda1fff7e0, k00=0)
+    at /home/danbev/work/llama.cpp/ggml/src/ggml-cuda/template-instances/../mmq-vec-dot.cuh:385
+```
+Looking above we can see that type=, J=8, and fallback is false.
+```
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+                                                               12   8  false                  
+                              = 76                                 
+```
+`rows_per_warp`will b 16
+
+Now, a warp (32 threads) owns 16 rows
+```c++
+
+    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const half2 * x_dm = (const half2 *) x_qs + 2*MMQ_TILE_NE_K;
+    const int   * y_qs = (const int   *) y + 4;
+    const half2 * y_dm = (const half2 *) y;
 
     tile_A   A[ntx][MMQ_TILE_NE_K/QI8_1];
     float2 dmA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/QI8_1];
+
+    const int i0 = (threadIdx.y/ntx)*rows_per_warp;
 ```
+
 tile is defined in mma.cuh:
 ```c++
     template <int I_, int J_, typename T, data_layout ds_=DATA_LAYOUT_I_MAJOR>
@@ -3539,6 +3634,12 @@ type = @local struct tile<16, 8, int, ggml_cuda_mma::DATA_LAYOUT_I_MAJOR> {
 } [1][4]
 (cuda-gdb) p A    
 $17 = {{{x = {0, 0, 0, 0}}, {x = {0, 0, 0, 0}}, {x = {0, 0, 0, 0}}, {x = {0, 0, 0, 0}}}}
+
+(cuda-gdb) ptype dmA
+type = @local struct float2 {
+    @local float x;
+    @local float y;
+} [1][2][4]
 ```
 
 __wip__
