@@ -81,6 +81,9 @@ pinned: src/pinned.cu
 ldmatrix: src/ldmatrix.cu
 	$(NVCC) $(CUDA_FLAGS) -o $@ $< -Xptxas -v
 
+ldmatrix-mma: src/ldmatrix-mma.cu
+	$(NVCC) $(CUDA_FLAGS) -o $@ $< -Xptxas -v
+
 dp4a: src/dp4a.cu
 	$(NVCC) $(CUDA_FLAGS) -o $@ $< -Xptxas -v
 
@@ -135,6 +138,12 @@ vec_add: src/vec_add.ptx
 
 launcher: src/launcher.cpp
 	g++ -g -O0 $< -I/usr/local/cuda/include -L/usr/local/cuda/lib64 -lcuda -o $@
+
+shared-mem: src/shared-mem.cu
+	$(NVCC) $(CUDA_FLAGS) -o $@ $< -Xptxas -v
+
+shared-mem-ncu: shared-mem
+	sudo env "PATH=$PATH" ncu --metrics l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld,l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st ./$<
 
 
 EXAMPLES = info wmma threads inc array-add streams graphs matrix-mul \
