@@ -43,15 +43,6 @@ not have access to a GPU and thought that I would just be using llama.cpp
 quantize example to quantanise the model. But now that I have access to a GPU
 I can quantanise the model using GPTQ.
 
-#### GGML (Georgi Gerganov Machine Learning)
-GGML models are optimized for `CPU`s. So the inference is done on CPUs and is
-faster on CPUS. The models can be slightly larger than GPTQ models.
-"GG" refers to the initials of its originator (Georgi Gerganov) and I think
-ML is just for machine learning. It is a [C library](https://github.com/rustformers/llm/blob/main/crates/ggml/README.md).
-
-GPTQ's are optimized `GPU`s. So the inference is done on GPUs and is faster on
-GPUs.
-
 So depending on your execution environment you should choose the model that is
 optimized for that environment.
 
@@ -59,14 +50,7 @@ For example, on hugging face you might see multiple versions of a model that
 have been build/optimized using GGML or GPTQ:
 ```
 https://huggingface.co/TheBloke/Llama-2-7b-Chat-GPTQ
-https://huggingface.co/TheBloke/Llama-2-7B-Chat-GGML
 ```
-This was something that has confused be in the past so it was nice to finally
-get an answer to what this suffixes mean.
-
-There is also a new format called
-[GGUF](https://github.com/ggerganov/ggml/blob/master/docs/gguf.md) which is a
-replacement for GGML.
 
 ### AutoGPTQ
 This is a library from Huggingface which enables you to quantanise a pre-trained

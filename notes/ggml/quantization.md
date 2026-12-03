@@ -303,8 +303,8 @@ exactly one non-zero digit before the binary point:
 ```
 Because a normalized binary number is guaranteed to start with this 1. the
 hardware does not spend an actual bit storing it.
-So while the while we only have a single bit for the mantissa the ALU will
-automatically prepend a hidden 1. before M0:
+So while we only have a single bit for the mantissa the ALU will automatically
+prepend a hidden 1. before M0:
 ```console
 significand = (1.M0)₂
 ```
@@ -397,7 +397,7 @@ Effective exponent = E_stored - 7
 ```
 In classical IEEE 754 an exponent of all 1s (E=1111) is reserved for +-INF and
 NaN. But in an 8-bit float E=15 is available for standard numbers except for
-when all the mantissa bits are also 1s (1111111 = NaN). The larges finite
+when all the mantissa bits are also 1s (1111111 = NaN). The largest finite
 mantissa is therefor when E=15 is 110₂. So if we set all the bits to their max:
 ```console
 Sign bit (S): 0     (+1)
@@ -1428,10 +1428,10 @@ this single `block_q4_K` block takes 144 bytes, so we save 16 bytes which is
 about 10% of the size. This is a significant saving when we have many blocks.
 
 So how is this saving achieved?  
-The "secret" is how the the instead of using full precision values for the
-delta/scale and the minimum value, the K block quantizes these values. So there
-is like two levels of quantization being used here.
-```
+The "secret" is how instead of using full precision values for the delta/scale
+and the minimum value, the K block quantizes these values. So there is like two
+levels of quantization being used here.
+```console
 8 block_q4_1:
 8 full precision deltas/scales: 8 x 16 = 128 bits
 8 full precision mins         : 8 x 16 = 128 bits
@@ -2027,7 +2027,7 @@ So we can see that the scale is saved in the scales array and the max scale is
 updated if the new scale is larger than the current max scale. The same goes for
 the min value.
 
-Next we will quantize the scale an min values. Notice that 63 is uses as the
+Next we will quantize the scale and min values. Notice that 63 is uses as the
 maximum value for the scale and min values, so we are going to quantize the
 scales and mins to fit in 6 bits, which is the number of bits required to
 represent 63.

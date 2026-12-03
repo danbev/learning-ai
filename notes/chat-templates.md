@@ -2156,3 +2156,21 @@ in this case. This is where the PEG parser comes into play
 
 
 _wip_
+
+### Template syntax (jinja)
+Whitepace trimming:
+```console
+{%- ... -%}
+{{- ... -}}
+```
+The - inside strip leading and trailing whitepaces.
+
+```console
+{%- if t is string -%}\n{
+```
+
+```console
+{{- t | replace(\"\\x00\", \"\") -}}
+```
+This is replacing null terminator characters (\0) with "". This is common to 
+check for as this can mess up c/c++ char*.
