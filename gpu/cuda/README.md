@@ -327,6 +327,40 @@ is actually passing `ldmatrix.sync.aligned.m8n8.x4.b16`:
         : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
         : "l"(xs));
 ```
+The ldmatrix instruction has as `.sync` component which means that it will operate
+on all 32 lanes have of this warp have arrived.
+
+The `.aligned` part means that we promise that this instruction is not reached
+by some lanes/threads from one branch and other threads from another, like it
+must not be in a if/else branch. So this has nothing do to with memory alignement
+which was my first thought.
+
+The `.m8n8` is specifying that we are working with 8x8 matrix, and in this case
+we say we have `.x4`. So what we are doing is basically tiling the A matrix.
+An 8x8 matrix of b16 elements is 8 rows x 16 bytes which in our int view is 8 rows
+x 4 ints (each int holding int8 valeus)
+```console
+            int 0    int 1    int 2    int 3      int 4    int 5    int 6    int 7
+row  0:  00000000 10101010 20202020 30303030 | 40404040 50505050 60606060 70707070
+row  1:  01010101 11111111 21212121 31313131 | 41414141 51515151 61616161 71717171
+row  2:  02020202 12121212 22222222 32323232 | 42424242 52525252 62626262 72727272
+row  3:  03030303 13131313 23232323 33333333 | 43434343 53535353 63636363 73737373
+row  4:  04040404 14141414 24242424 34343434 | 44444444 54545454 64646464 74747474
+row  5:  05050505 15151515 25252525 35353535 | 45454545 55555555 65656565 75757575
+row  6:  06060606 16161616 26262626 36363636 | 46464646 56565656 66666666 76767676
+row  7:  07070707 17171717 27272727 37373737 | 47474747 57575757 67676767 77777777
+         ------------------------------------+------------------------------------
+row  8:  08080808 18181818 28282828 38383838 | 48484848 58585858 68686868 78787878
+row  9:  09090909 19191919 29292929 39393939 | 49494949 59595959 69696969 79797979
+row 10:  0a0a0a0a 1a1a1a1a 2a2a2a2a 3a3a3a3a | 4a4a4a4a 5a5a5a5a 6a6a6a6a 7a7a7a7a
+row 11:  0b0b0b0b 1b1b1b1b 2b2b2b2b 3b3b3b3b | 4b4b4b4b 5b5b5b5b 6b6b6b6b 7b7b7b7b
+row 12:  0c0c0c0c 1c1c1c1c 2c2c2c2c 3c3c3c3c | 4c4c4c4c 5c5c5c5c 6c6c6c6c 7c7c7c7c
+row 13:  0d0d0d0d 1d1d1d1d 2d2d2d2d 3d3d3d3d | 4d4d4d4d 5d5d5d5d 6d6d6d6d 7d7d7d7d
+row 14:  0e0e0e0e 1e1e1e1e 2e2e2e2e 3e3e3e3e | 4e4e4e4e 5e5e5e5e 6e6e6e6e 7e7e7e7e
+row 15:  0f0f0f0f 1f1f1f1f 2f2f2f2f 3f3f3f3f | 4f4f4f4f 5f5f5f5f 6f6f6f6f 7f7f7f7f
+
+```
+
 So we have 4 output (`=`) registers as this is using the x4 version of this
 operation which means load 4 matrices. And we have one input 64 bit register
 (`l`) which stores the pointer xs. So each thread will have a different xs
