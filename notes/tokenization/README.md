@@ -350,3 +350,89 @@ $56 = std::forward_list = {
 [1] = {type = FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT, token = -1, _dummy = "", raw_text = "<s>What is LoRA?</s>", offset = 3, length = 13},
 [2] = {type = FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN, token = 2, _dummy = "", raw_text = "", offset = 0, length = 0}}
 ```
+
+### Conversion
+In a HR model we might find the following files:
+* tokenizer.json which is the fast tokenizers RUST library. This contains the
+  normalizer, pre_tokenizer (the regex), the model (BPE vocab and merges), decoder
+  and added tokens. This is the file that matters for BPE models.
+
+* tokenizer.model is a SentencePiece model (protbuf).
+
+* tokenizer_config.json is a wrapper settings for transformers. Contains handling
+  of BOS/EOS tokens, clean_up_tokenization_spaces, often the chat template and
+  special-token metadata.
+
+* tekken.json is Mistral's own format read via mistral_common.
+
+When we load a model in python like this:
+```python
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("google/Gemma4")
+```
+First `tokenizer_config.json` will be read and checks the tokenizer_class:
+```console
+  "tokenizer_class": "GemmaTokenizer",
+```
+AutoTokenzier has `use_fast=True` as the default the Rust library will parse
+tokenizer.json which builds the internal C/Rust data structures for regex
+splitting, vocab look ups and BPE merges.
+
+We can force the pure python tokenizer if we wanted to:
+```python
+tokenizer = AutoTokenizer.from_pretrained("path/to/model", use_fast=False)
+```
+
+
+In the model conversion `tokenizer.ggml.model` is the tokenizer algorithm.
+For example:
+```
+gpt2  (byte-level BPE)  (_set_vocab_gpt2())
+llama (SentencePiece)   (_set_vocab_sentencepiece())
+bert  (WordPiece)
+t5    (Unigram)
+```
+
+`tokenizer.ggml.pre` is the pre-tokenizer which only really matter for BPE. Recall
+that in BPE text is first split into words by a regex. Different model families
+use different regexes.
+
+
+### pre_tokenizer
+```console
+  "pre_tokenizer": {
+    "type": "Split",
+    "pattern": {
+      "String": " "
+    },
+    "behavior": "MergedWithPrevious",
+    "invert": false
+  },
+  "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+      {
+        "Sequence": {
+          "id": "A",
+          "type_id": 0
+        }
+      }
+    ],
+    "pair": [
+      {
+        "Sequence": {
+          "id": "A",
+          "type_id": 0
+        }
+      },
+      {
+        "Sequence": {
+          "id": "B",
+          "type_id": 1
+        }
+      }
+    ],
+    "special_tokens": {}
+  },
+```
