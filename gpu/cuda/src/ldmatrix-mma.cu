@@ -63,9 +63,16 @@ __global__ void ldmatrix_mma_kernel(const int8_t * g_A, const int8_t * g_B, int 
     // = output
     // r is an .u32 32 bit register.
     // l  is an input 64 bit register which stores the pointer xs.
+    // Notice that the above command will set the output in the registers
+    // specified a[0], a[1], a[2], a[3]. And keep in mind that ldmatrix.sync is
+    // operating on all threads at once, that is the sync part. This is how it
+    // can actually "shuffle" and determine correct values for each threads output
+    // registers. And we are later passing these registers to mma.sync.
 
-    // same as load_generic for tile<8, 8, int> (vec_dot uses load_generic for
-    // B, "faster than load_ldmatrix"):
+    // same as load_generic for tile<8, 8, int>, vec_dot uses load_generic for
+    // B, This is done in ggml and I'm including it to match that code as close
+    // as possible. It has the comment: "faster than load_ldmatrix", but I don't
+    // know the reason for this. TODO: try to understand the reason for this.
     b[0] = s_B[(lane / 4) * STRIDE + 0*4 + lane % 4];
     b[1] = s_B[(lane / 4) * STRIDE + 1*4 + lane % 4];
 
