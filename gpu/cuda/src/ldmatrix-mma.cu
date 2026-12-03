@@ -60,7 +60,7 @@ __global__ void ldmatrix_mma_kernel(const int8_t * g_A, const int8_t * g_B, int 
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
         : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
         : "l"(xs));
-    // = output
+    // = output (writable)
     // r is an .u32 32 bit register.
     // l  is an input 64 bit register which stores the pointer xs.
     // Notice that the above command will set the output in the registers
@@ -81,6 +81,7 @@ __global__ void ldmatrix_mma_kernel(const int8_t * g_A, const int8_t * g_B, int 
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    // + means the register is read/writable.
 
     // C fragment layout, same as tile<16, 8>::get_i/get_j:
     //   c[0] = (g,   2t)   c[1] = (g,   2t+1)
