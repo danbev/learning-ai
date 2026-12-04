@@ -3180,3 +3180,114 @@ void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_
     }
 }
 ```
+
+### Vector quantization
+This is different from scalar quantization where each weight is mapped
+individually to a quantized value, that is, each weight has its own bits.
+
+With vector quantization a group of weights are mapped together into a single
+codebook entry. The idea is: instead of asking "what number represents this
+single weight?", we ask "which pre computed vector of 8 numbers best represents
+this group of 8 weights". So for scalar quantization the unit of quantization is
+just one weight at a time, but for vector quantization the unit is a group of
+weights jointly, like a group of 2, 4, 8 for example.
+
+This is what a block for this can look like in ggml:
+```c++
+typedef struct {
+    ggml_half d;         // 2 bytes = 16 bits
+    uint16_t qs[QK_K/8]; // QK_K=256, 256/8=32, 32 * 2 bytes = 64 = 512 bits
+} block_iq2_xxs;
+```
+The I stands for importance quantization, the 2 means two bits, and xxs is just
+for extra extra small.
+
+So we have a total of 66 bytes which is 528 bits, and we are storing/encoding
+256 weights in each block:
+```console
+528 bits / 256 weights = 2.0635 bits per weight.
+```
+
+
+The quantized uint16_t values (32 of them in this case are packed and contain
+the following information:
+* grid index, 8 bits: which of the 256 codebook vectors to use for a group of 8 weights
+* sign bits,  7 bits: which of the 8 weights are negative.
+* local scale 4 bits: fine grained scale per 32 weight sub block.
+
+The code book is a lookup table of 256 uint64_t values. So each entry is 64 bits
+, so that means each entry can represent 8 bytes. Each byte is 2 hex digits:
+```c++
+GGML_TABLE_BEGIN(uint64_t, iq2xxs_grid, 256)
+    0x0808080808080808, // [8, 8, 8, 8, 8, 8,  8,  8]
+    0x080808080808082b, // [8, 8, 8, 8, 8, 8,  8, 43]
+    0x0808080808081919, // [8, 8, 8, 8, 8, 8, 25, 25]
+    0x0808080808082b08, // [8, 8, 8, 8, 8, 8, 43,  8]
+    ...
+GGML_TABLE_END()
+```
+And the entire table contains only those three hex values. To understand this
+we have to understand what they represent.
+```console
+{8, 25, 43}
+
+25-8=17
+43-24=18 ≈ 17
+
+0.5 * 17 = 8.5
+1.5 * 17 = 25.5
+2.5 * 17 = 42.5
+
+[-2.5, -1.5, -0.5,  0.5, 1.5, 2,5]
+[-43 , -25 , -8  ,    8,  25, 43 ]
+```
+Lets take an example of floating point values to understand this better:
+```console
+w = [-0.02, 0.07, -0.01, -0.02, 0.11, -0.03, 0.02, -0.02]
+
+Remove the signs
+w = [0.02, 0.07, 0.01, 0.02, 0.11, 0.03, 0.02, 0.02]
+
+Orignal signs:
+s = [-, +, -, -, +, -, +, -]
+Odd number of negative values, so we flip the smallest (magnitude value, the
+value closest to zero). Which is -0.01 so we flip that giving:
+s = [-, +, +, -, +, -, +, -]
+```
+This allows us to save one bit for reach uint26_t value stored we have 4*7=28
+instead of 4*8=32. Those extra 4 bits can then we used for the sub-block scale.
+
+So lets say our delta is 0.0025 for this block:
+```console
+w = [0.02/0.0025, 0.07/0.0025, 0.01/0.0025, 0.02/0.0025, 0.11/0.0025, 0.03/0.0025, 0.02/0.0025, 0.02/0.0025]
+  = [8.0, 28.0, 4.0, 8.0, 44.0, 12.0, 8.0, 8.0]
+```
+This brings us to the same scale but notice these are not exact matches for the
+values in the loopup table, they are only one of three values {8, 25, 43}. So
+what we do is find the closes in the grid using the smallest square distance).
+```console
+Target:      [  8.0, 28.0,  4.0,  8.0, 44.0, 12.0,  8.0,  8.0 ]
+
+Candidate 0: [  8,    8,    8,    8,    8,    8,    8,    8   ]  -> bad match (misses 28 and 44)
+Candidate 1: [  8,    8,    8,    8,    8,    8,    8,   43   ]  -> wrong positions
+Candidate k: [  8,   25,    8,    8,   43,    8,    8,    8   ]  -> very close!
+```
+We don't store floats or quantized integer values, instead we store the following
+for these 8 weights:
+* Grid index k (8 bits)
+* Sign bits 0b100101010 (7 bits)
+* Scale db: shared accross 32 weights plus the superblock d.
+
+To dequantize later we can do the following:
+```console
+1) Look up grid[k]:
+    [  8,    25,     8,     8,    43,      8,        8,   8   ]
+2) Reapply the signs:
+    [ -8,   +25,    +8,    -8,   +43,     -8,       +8,   -8  ]
+3) Multiply by db=0.0025:
+    [ -0.02, 0.0625, 0.02, -0.02, 0.1075, -0.02,  0.02, -0.02 ]
+
+Original:      [ -0.02,  0.0700, -0.01, -0.02,  0.1100, -0.03,  0.02, -0.02 ]
+Reconstructed: [ -0.02,  0.0625, +0.02, -0.02,  0.1075, -0.02,  0.02, -0.02 ]
+```
+_wip_
