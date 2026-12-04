@@ -4116,9 +4116,23 @@ it just looks like variables are magically being used)
 ```
 There are also casts are just to avoid warnings about unused variables which
 I've removed for clarity here.
+
 Notice the pattern here that is used. For the source tensor we have `ne` for
 number of elements and `nb` for number of bytes (stride), followed the source
 index (src0, src1 etc), and then the dimension index.
+
+So each name has three parts:
+```console
+ne   1   2 
+↑    ↑   ↑
+|    |   |
+|    |   + dimension: 0..3
+|    + tensor : 0 = src0, 1 = src1, 2 = src2 etc.
++----- what: ne = number of elements, nb = number of bytes.
+```
+
+
+
 For the destination tensor (mul in this case), these are named only using
 ne and nb followed by the dimension index (there is only one dst tensor).
 

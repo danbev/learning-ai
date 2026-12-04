@@ -474,6 +474,7 @@ landscapes.
 ### Second-order Optimization Algorithms
 These are algorithms that use the second derivative, a Hessian matrix that
 provides information about the curvature of the function.
+
 Lets look at an example:
 ```
 f(x, y) = x² - y²

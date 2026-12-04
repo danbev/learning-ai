@@ -78,7 +78,7 @@ the data type of the token embedding weights using `--token-embedding-type`:
   ...
 ```
 
-So this models original weights are in bf16 so we frist convert to that:
+So this models original weights are in bf16 so we first convert to that:
 ```console
 (venv) $ export MODEL_PATH=~/work/ai/models/gemma-3-27b-it-qat-q4_0-unquantized/
 (venv) $ make causal-convert-model-bf16

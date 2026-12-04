@@ -1391,9 +1391,9 @@ argument:
 PR: https://github.com/ggml-org/llama.cpp/pull/27694
 
 In the previous section we walked through the normal speculative decoding process
-and here we are going to look at a new probablistic speculative decodeing
+and here we are going to look at a new probablistic speculative decoding
 implementation which will not just do a greedy/argmax sampling, but instead use
-probabablistic sampling to improve acceptance lenghts/rates and throughput.
+probabalistic sampling to improve acceptance lengths/rates and throughput.
 
 If we look in server-context.cpp and its `post_decode` function we have the following
 if statement where diffenent types of speculative drafting is chosen:
@@ -1481,7 +1481,7 @@ Next we have:
 ```
 If a previous draft verification round only partially accepted its draft we
 can't go throught the upcoming process as these tokens were already decided
-during the original attempt. If we don't the later code would consumer from
+during the original attempt. If we don't the later code would consume from
 gsmpl->rng which would move its stat forward, plus we risk that the outcome is
 different which is also incorrect. So if we are just replaying then we accept
 the token.
@@ -1508,18 +1508,18 @@ out the token in question.
             llama_sampler_apply(gsmpl->grmr, &arr);
         }
 ```
-So in our case what we got out of common_sampler_get_candidates), which is basically
-get data from the common_sampler_sample operation is:
+So in our case what we got out of common_sampler_get_candidates, which is basically
+the data from the common_sampler_sample operation is:
 ```console
 (gdb) p *cur_p
 $40 = {data = 0xaaaac406c000, size = 1, selected = 0, sorted = true}
 (gdb) p *cur_p->data
 $42 = {id = 1156, logit = 32.1972351, p = 1}
 ```
-So whis sampled only one candidate with a large logit of 32.1972. But imagine
+So this sampled only one candidate with a large logit of 32.1972. But imagine
 that we had multiple candidated tokens, in that case they would be compied into
 `cand` and then a `llama_token_data_array` would be created to store them so
-that `llama_samper_apply can be applied, enabling it to check if the specific
+that `llama_samper_apply` can be applied, enabling it to check if the specific
 token keeps the grammar valid. If a token breaks the grammar it will gets its
 logits set to -INFINITY. Note that this updated only happends to the cand vector
 entries and not the cur_p.
@@ -1647,6 +1647,7 @@ distribution and check if that sampled value is less than the target prob / draf
 Lets say that p_x = 0.3 (target) and q_x = 0.6 (draft), this means that the draft
 is proposing this token twice as often as it should be, so we would only accept
 it half of the time, p/q, 0.3/0.6 = 0.5 to compensate/correct for that.
+
 So for our case q_x > 0.0f is true so we don't execute the right hand side of the
 &&, we accept this token, add the token to the result and continue with the
 next token.
@@ -1698,7 +1699,7 @@ This would never happen with a non-speculative decoding and would be worse than
 if we had just decoded a single token. We need to guarantee that speculative
 decoding is always at least as fast as standard decoding so every verification
 pass must emit at least one token.
-So if d₁ failes the target models discards d₂ and d₃, but it corrects and replaces
+So if d₁ fails the target models discards d₂ and d₃, but it corrects and replaces
 d₁.
 ```console
 [t0, d₁, d₂, d₃]
@@ -1710,7 +1711,7 @@ d₁.
 And then generation keeps going but this time anchored by d₁ (the corrected
 token that is). How this is corrected/replaced is what the residual is all about.
 
-If we were not doing probabalistic sampling and instread greedy/argmax we would
+If we were not doing probabalistic sampling and instead greedy/argmax we would
 simply take argmax(p) = t₁, that is if the probability of d₁ != t₁ we would
 reject d₁ and output t₁ as the replacement and reject d₂ and d₃.
 
@@ -1725,7 +1726,7 @@ Target wants:   A (50%), B(30%), C(20%)
 Draft proposed: B
 ```
 Target rolled the dice and rejected B. If we were to sample p(x), B still has a
-30% chance of being drawn! This is now what we want as the target model just
+30% chance of being drawn! This is not what we want as the target model just
 rejected the draft models proposal (B). This would lead to the output distribution
 being corrupted, the model would generate B 42% of the time instead of 30%.
 

@@ -764,4 +764,18 @@ acceptance ratio = 0.4517 / 0.2485 ≈ 1.814
 ```
 
 
+### Testing
+We are not testing that the draft model's predictions match the target model's
+distribution. The draft model is smaller and inherently imperfect, its own raw
+predictions will almost certainly diverge from the target.
+
+What we are testing is that the speculative engine's final emitted tokens match
+the target model's distribution, despite relying on that imperfect draft model.
+So when there are rejection/acceptance in the drafting they should still produce
+the same probability distribution (with some margin of error) as if we directly
+sampled from the target model.
+
+Does enabling speculative decoding distort the output tokens compared to
+sampling directly from the target model alone?
+
 

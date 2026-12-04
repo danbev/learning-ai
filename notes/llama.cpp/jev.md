@@ -161,9 +161,9 @@ prompt and one task. Currently only Clef uses this:
             }
 ```
 So in our case we will iterate over the 5 questions we have. We will create
-on server task per variant. Only Lev currently creates a second variant and I'll explain
-what this is later. And notice that decision.fill_task is called to fill the
-task.
+one server task per variant. Only Lev currently creates a second variant and
+I'll explain what this is later. And notice that decision.fill_task is called to
+fill the task.
 
 ```c++
 void server_decision_context::fill_task(
@@ -177,8 +177,8 @@ void server_decision_context::fill_task(
         server_task & task) const {
     const std::string prompt = render(state, questions, question, variant, files.size());
 ```
-Render is what will "render" the prompt that will sent to the model for process
-and it is per task.
+Render is what will "render" the prompt that will be sent to the model for
+process and it is per task.
 ```c++
 std::string server_decision_context::render(
         const json & state,
@@ -237,7 +237,7 @@ So we first have our ninja input json:
     ]
 }
 ```
-This will be possibly be modified depending on the model type.
+This will possibly be modified depending on the model type.
 ```c++
     jinja::context ctx(tmpl->source());
 ```
@@ -408,7 +408,7 @@ Back in server-context we will then post the task to the server_response_reader
 ```console
             rd.post_tasks(std::move(tasks));
 ```
-The response reader is own by the HTTP response object (res) and it connects
+The response reader is owned by the HTTP response object (res) and it connects
 the HTTP handler to the servers task/result queues. This call prepares to recieve
 the results and also submits the work (server-queue.cpp):
 ```c++
@@ -599,14 +599,15 @@ Answer with the letter of the best option only.<|im_end|>\n<|im_start|>assistant
 ```
 So we are passing the above prompt to llama_process/llama_decode and we will just
 take the last predicted logits and then select the 4 tokens we are interested in,
-the probabilites for token id A, B, C, and D. And we take the one with the higest
-probabilitiy. There could be other token ids with hight probabilites then these
+the probabilites for token id A, B, C, and D. And we take the one with the highest
+probabilitiy. There could be other token ids with higher probabilites then these
 tokens but we simply ignore them.
 
 So this is using the normal autoregressive computation graph, same as Qwen35 but
 this model has been specialized for the prompt format above and interpreting
-the output to make decisions. So nothing in changes in the ggml graph iteself
-for OpenJev. But for Kev which is also based on Qwen35 it does add two tensors.
+the output to make decisions. So nothing in changes in the ggml graph itself for
+OpenJev. But for Kev which is also based on Qwen35 it does and it adds two
+tensors.
 
 ### Kev
 ```console
@@ -751,7 +752,7 @@ what the model has predicted, but these are not logits remember, they are
 projected embeddings of the last token. This is named as the embd_q for query
 or question. This is what the model has predicted.
 
-Next we are doing to iterate over all the markers that we stored earlier, for
+Next we are going to iterate over all the markers that we stored earlier, for
 example:
 ```console
 <|box_start|>refund: wants money back<|box_end|>
@@ -963,3 +964,4 @@ TODO:
 
 
 
+### Numeric Output Uncertainty Likelihood (noul)

@@ -438,8 +438,12 @@ s_inner = quantize_to_fp8( ------------------------- )
                                    6.0
 ```
 S_outer already centered the the global magnitude so S_inner_b only has to
-resolve the local variance between the adjacent tokens.
+resolve the local variance between the adjacent tokens. So we are dividing each
+block element by the global scale and then taking the max of all of them and
+normalizing to 6.0 which is the E2M1 scale. And this is a E4M3 value.
 
+We can then use the global and block scale to create the E2M1 value for each
+element in the block:
 ```console
                               x_i
 V_E2M1_i = round_to_fp4( -------------------  )
@@ -450,8 +454,6 @@ So lets say we have the following tenor and we want to store it in NVFP4:
 ```console
 a = [...}
 ```
-
-
 
 So to break this down a bit, one quantized value in NVFP4 consists of 4 bits
 in E2M1 of the actual quantized value, plus a 8 bit in E4M3 (inner scale), and
@@ -491,6 +493,8 @@ global: [0 1 2 3 ..                                               31]
 [Output to Global Memory] (FP16 / BF16 / FP32)
 ```
 
+
+
 ### nvfp4 model conversion
 I'm not sure where to put this but I need to understand how these tensor are
 handled in the model conversion (convert_hf_to_gguf.py).
@@ -500,7 +504,7 @@ method) we have the following code:
 ```python
     def prepare_tensors(self):
         # detect NVFP4 quantization (ModelOpt format)
-        quant_algo = (self.hparams.get("quantization_config") or {}).get("quant_algo")
+        quant_algo =   (self.hparams.get("quantization_config") or {}).get("quant_algo")
         quant_method = (self.hparams.get("quantization_config") or {}).get("quant_method")
         quant_layers = (self.hparams.get("quantization_config") or {}).get("quantized_layers") or {}
         quant_config_file = self.dir_model / "hf_quant_config.json"
@@ -524,7 +528,7 @@ method) we have the following code:
 
         self._is_nvfp4 = quant_algo == "NVFP4"
 ```
-So this part is about detecting the quantiation type from either the config.json
+So this part is about detecting the quantization type from either the config.json
 or a separate hf_quant_config.json.
 
 Following that we have:
@@ -540,8 +544,8 @@ Following that we have:
 Notice that this is done before dequant_model().
 In the original model, for every linear layer, like self_attn.q_proj we will
 have 3 tensors:
-* .weight         int8    Packed nibbles, 2 values per byte. (No scaling info here)
-* .weight.scale   e4m3    Local micro scales, one for every 16 weights (block scales)
+* .weight         int8    Packed 4-bit nibbles, so E2M1 values per byte.
+* .weight.scale   e4m3    Local block/inner scales, one for every 16 weights
 * .weight.scale2  float32 The global scale, one for the entire tensor.
 
 Lets take a look at a concrete model:
@@ -686,7 +690,7 @@ tensor([[ 8.0000,  9.0000,  8.0000,  ...,  7.5000,  5.5000,  6.0000],
         [ 6.0000,  9.0000,  6.0000,  ...,  5.0000,  8.0000,  5.0000]],
        dtype=torch.float8_e4m3fn)
 ```
-Next we have the global scales which are options for some models:
+Next we have the global scales which are optional for some models:
 ```python
             scale2 = LazyTorchTensor.to_eager( self.model_tensors.get(scale2_name, lambda: torch.tensor(1.0))() )
             input_scale = LazyTorchTensor.to_eager(self.model_tensors.get(input_scale_name, lambda: torch.tensor(1.0))())

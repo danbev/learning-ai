@@ -28,16 +28,16 @@ multi-GPU and multi-node collective communication primitives.
 A CUDA program would have a `.cu` suffix. The nvcc compiler will separate out
 the host (CPU) code from the device (GPU) code. The host code is compiled by
 the host compiler (gcc, clang, etc.) and the device code is compiled by the
-NVIDIAs proprietary backend compiler named PTXAS (PTX ASsembler) into an
-intermediate representation (PTX) which is later converted into binary code for
-the GPU.
+NVIDIAs proprietary backend compiler named PTXAS (Parallel Thread Execution
+ASsembler) into an intermediate representation (PTX) which is later converted
+into binary code for the GPU.
 
 The host will call code on the GPU using something that is called kernel calls.
 A kernel is a function that is executed on the GPU. Each kernel functions runs
 the same code but on different data.
 
 ```c++
-__global__ void add_arrays(int *a, int *b, int *c, int size) {
+__global__ void add_arrays(int * a, int * b, int * c, int size) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid < size) {
         c[tid] = a[tid] + b[tid];

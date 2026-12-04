@@ -91,8 +91,8 @@ Notice the number `96` in the network name:
 This is the sequence length, the number of tokens that are processed in a single
 execution. This is also different from what we might be used to in llama.cpp where
 the sequence length is dynamic. But since the Hailo compiler has to physically
-map the model's layers and internal attention matrices directly onto silico
-nmemory cells, the input sizes must be completely static.
+map the model's layers and internal attention matrices directly onto silicon
+memory cells, the input sizes must be completely static.
 
 Also notice that we have not just one input either, but 6 different inputs.
 ```console

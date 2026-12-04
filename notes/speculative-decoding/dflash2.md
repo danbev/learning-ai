@@ -95,7 +95,7 @@ pos0[2]"fresh" [  0.5            0.1              1.1  ]
    projected hidden state h, steering the choices toward coherent phrasing.
 
 3. A C++ runtime (dflash.cpp) walks the lattice using dynamic programming
-   (Viterbi search) to find the path that maximizes total probability.
+   (Viterbi search), or a greedy algorithm to find the path that maximizes total probability.
 
 Result: Multi-modal collisions are eliminated, order is preserved, and suffix
 acceptance rates remain high—all while keeping the draft phase 100% parallel.
@@ -152,11 +152,11 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * unary       = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, logits_rows, candidates),
                                                 top_k, n_tokens);
 ```
-Unary here a score that depends on only one thing in isolation. How good does
+Unary here s a score that depends on only one thing in isolation. How good does
 the model think candicate X is at this position, on its own.
 So we call ggml_top_k which will create a tensor operation that will return the
 indices of the top k candidates when the graph is later executed. And we then
-use those indices to plick out the actual candidate values from the logits and
+use those indices to pluck out the actual candidate values from the logits and
 they will then be stored in the unary tensor.
 
 
@@ -183,7 +183,7 @@ $5 = std::vector of length 4, capacity 4 = {0, 0, 0, 0}
 (gdb) p n_seq
 $6 = 4
 ```
-I'm runnin llama-server which has 4 sequences/slots.
+I'm running llama-server which has 4 sequences/slots.
 Next we will iterate over all the sequences:
 ```c++
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -556,7 +556,7 @@ $147 = std::vector of length 1, capacity 1 = {1156}
 We then continue and to the same for all of the remaining 7 blocks.
 
 So I know I've been sort of doing this by jumping back and forth and I need to
-revisit the order later but after having gone thought the above code inte the
+revisit the order later but after having gone thought the above code in the
 drafter lets revisit build_dflash2_selector and see if it makes more sense now.
 This function is called from llama_model_dflash::graph<false>::graph:
 ```c++
@@ -741,8 +741,8 @@ This is looks kind of complicated and I want to step back and take a look at
 the overall picture to understand what we are doing...I've sort of lost track
 stepping through the code and focusing on that.
 
-So at this point the graph that has been built the graph for the flash diffusion
-decoder. So we got here when llama_process was called in the the draft
+So at this point the graph that has been built is the graph for the flash diffusion
+decoder. So we got here when llama_process was called in the draft function:
 ```console
 (gdb) up 8
 #8  0x0000fffff2b8990c in common_speculative_impl_draft_dflash::draft (this=0xaaaabadd6340,

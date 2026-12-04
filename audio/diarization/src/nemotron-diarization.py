@@ -18,7 +18,8 @@ model = AutoModelForAudioFrameClassification.from_pretrained(
 print(model)
 
 # Load 16 kHz mono audio
-audio_path = "samples/conversation.wav"
+#audio_path = "samples/conversation.wav"
+audio_path = "samples/ami_en2002d_2132.wav"
 audio, sr = sf.read(audio_path)
 if sr != 16000:
     import librosa

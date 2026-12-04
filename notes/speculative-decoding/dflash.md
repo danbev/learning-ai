@@ -111,8 +111,8 @@ If I print these in llama.cpp I get:
 (gdb) p target_layer_ids
 $16 = std::vector of length 6, capacity 6 = {2, 6, 20, 30, 42, 52}
 ```
-Where we use 2, to mean the input to layer 2, which is the output of layer 1 so
-we are referring to the same layers even thought they are different in the original
+We use 2, to mean the input to layer 2, which is the output of layer 1 so we are
+referring to the same layers even though they are different in the original
 models configuration. The adding of +1 is done in conversion/qwen.py:
 ```python
         target_layer_ids = dflash_config.get("target_layer_ids", [])
@@ -140,8 +140,8 @@ That matches the fc.weight tensor:
 ```
 
 The following is to give a general overview of the process that we will later
-go through in details. But I think it helps to have a big picture view of what
-is doing on. We are using llama-server for this debugging session.
+go through in details. But I think it helps to have a an overview of what is
+going on. We are using llama-server for this debugging session.
 
 So recall that in dflash the above 6 layers are saved when the target model runs
 it decoding. As we will see later, when we step through the code, when the dflash
