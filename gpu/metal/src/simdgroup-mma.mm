@@ -83,7 +83,23 @@ int main(int argc, const char * argv[]) {
         id<MTLBuffer> bufFrag = [device newBufferWithLength:32*NREGS*sizeof(float)   options:MTLResourceStorageModeShared];
 
         id<MTLCommandQueue>         queue   = [device newCommandQueue];
-        id<MTLCommandBuffer>        cmd     = [queue commandBuffer];
+
+        MTLCaptureManager * captureManager = nil;
+        if ([NSProcessInfo.processInfo.environment[@"METAL_CAPTURE_ENABLED"] isEqualToString:@"1"]) {
+            captureManager = [MTLCaptureManager sharedCaptureManager];
+            MTLCaptureDescriptor * descriptor = [[[MTLCaptureDescriptor alloc] init] autorelease];
+            descriptor.captureObject = queue;
+            descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
+            descriptor.outputURL = [NSURL fileURLWithPath:@"/tmp/kernel.gputrace"];
+
+            NSError * captureError = nil;
+            if (![captureManager startCaptureWithDescriptor:descriptor error:&captureError]) {
+                fprintf(stderr, "Failed to start GPU capture: %s\n", captureError.localizedDescription.UTF8String);
+                return 1;
+            }
+        }
+
+        id<MTLCommandBuffer>             cmd = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoder];
 
         [encoder setComputePipelineState:pipeline];
@@ -97,6 +113,8 @@ int main(int argc, const char * argv[]) {
         [encoder endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+
+        [captureManager stopCapture];
 
         const float * C    = (const float *) bufC.contents;
         const float * frag = (const float *) bufFrag.contents;
