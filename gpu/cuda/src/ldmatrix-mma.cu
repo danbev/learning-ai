@@ -78,10 +78,31 @@ __global__ void ldmatrix_mma_kernel(const int8_t * g_A, const int8_t * g_B, int 
 
     // C += A * B, one instruction for the whole warp. Same asm as ggml's
     // mma(tile<16, 8, int> & D, const tile<16, 8, int> & A, const tile<8, 8, int> & B).
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+    //  The shape is m16n8k32
+    //        K=32               N=8               N=8
+    //      +--------+          +----+            +------+
+    // M=16 |   A    |  *  K=32 | B  |    =  M=16 | C, D |
+    //      +--------+          +----+            +------+
+    //       16x32 int8          32x8 int8         16x8 int32
+    asm(R"(
+        // mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {d} {a} {b} {c} 
+	// .row matrix A is row-major.
+	// .col matrix B is column-major.
+	// .s32 is the type of the result for D.
+	// .s8 is the type for A.
+	// .s8 is the type for B.
+	// .s32 is the type for C.
+        mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+	    {%0, %1, %2, %3}, // D (accumulator output)
+	    {%4, %5, %6, %7}, // A (16x32)
+	    {%8, %9},         // B (32x8)
+	    {%0, %1, %2, %3}; // C (accumulator input)
+	)"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-    // + means the register is read/writable.
+    // + means the register is read/writable and notice that we are specifying
+    // C as D which allows for C += A * B. We don't have more than one here
+    // but this what is used in ggml.
 
     // C fragment layout, same as tile<16, 8>::get_i/get_j:
     //   c[0] = (g,   2t)   c[1] = (g,   2t+1)
