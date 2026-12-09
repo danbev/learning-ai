@@ -1110,7 +1110,7 @@ _model.decoder.decoder.2.bias: torch.Size([1])
 So if we start with an raw audio input signal, this will first be sampled and
 quantized, which will give us a vector of floats.
 
-Next we divide this into frames/segments/chunks of the 512 samples. To this
+Next we divide this into frames/segments/chunks of 512 samples. To this
 we prepend the previous 64 samples to give a size of 576 samples. The a padding
 of 64 applied to the left and right of the samples which is reflective. This produces
 a size of 640 samples which is what the STFT will operate on.
@@ -4438,3 +4438,41 @@ Voice Activity Detection (VAD) options:
   -vp N,     --vad_speech_pad_ms           N [30     ] VAD speech padding (extend segments)
   -vo N,     --vad_samples_overlap         N [0.10   ] VAD samples overlap (seconds between segments)
 ```
+
+### Timestamps
+SO whisper processes audio in 30-second chunks and during transcription it
+generates special timestamp tokens like `[_0.00_]`, `[_1.24_]`. These are
+relative to the start of the audio chunk it was _given_ and not the original
+recording!
+
+So if whisper was handed a chunk starting at second 50 of the original, a
+`[_1.24_]` token means "1.24 seconds into this chunk", which is 51.24 seconds in
+the original.
+
+Before whisper sees the audio, VAD identifies which regions contain speech and
+strips out the silence. All the speech segments are concatenated together (with
+small synthetic silence gaps inserted between them so whisper's attention
+doesn't "bleed" across segment boundaries). This compressed audio is what
+whisper actually processes.
+
+So whisper's timestamp tokens are now relative to this compressed audio timeline,
+not the original. A `[_1.24_]` token might refer to a moment that was actually
+at second 185 in the original recording.
+
+To get timestamps that make sense against the original audio, we need to map
+every timestamp from the compressed timeline back to the original.  This is what
+the `vad_segments` table is for, it records for each speech chunk:
+"in the compressed audio this chunk runs from time A to time B, but in the
+original recording it was from time X to time Y."
+Any timestamp in [A,B] gets linearly interpolated to [X,Y].
+
+The subtle part is the gaps between speech chunks in the compressed audio. Those
+are the synthetic silences. A timestamp that falls there doesn't correspond to
+real audio at all, it's the boundary between two speech segments.
+The snap-to-nearest-boundary logic in whisper_map_token_time_segment_aware
+handles that case.
+
+Segment t0/t1 and token t0/t1 were using two different implementations of this
+mapping, and they could give inconsistent results for the same timestamp value
+which is why a token could appear to be positioned before its own segment in the
+original audio.
