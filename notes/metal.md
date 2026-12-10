@@ -1,6 +1,13 @@
 ## Metal
 Is Apple's low-level hardware-accelerated 3D graphics and compute framework.
 
+Keep in mind that on my M3 the GPU is not a separate unit, it is a system on
+chip (SoC) so the CPU, GPU, and the NPU are all on the same unit.
+
+It has a unified memory so there is no PCIe bus separating the CPU from the GPU,
+so there is not split between system RAM and VRAM like we have in CUDA. Instead
+we just have one memory address space.
+
 ### Shaders
 Are written in Metal Shading Language (MSL) which is based on C++14.
 There are different types of shaders:
@@ -342,3 +349,31 @@ kernel void kernel_penalties_f32(
     ...
 }
 ```
+
+### Frameworks
+A Framework on macos is basically a shared dynamic lib packages into a standardized
+bundle alongside C/Objective C header files and metadata.
+```cmake
+find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
+find_library(METAL_FRAMEWORK    Metal      REQUIRED)
+find_library(METALKIT_FRAMEWORK MetalKit   REQUIRED)
+```
+The above will search for these in:
+```console
+/System/Library/Frameworks/<Name>.framework
+```
+
+#### Foundation
+Is the base layer for almost every Apple framework, think of it like C++ std
+lib. It provides fundamental data types, memory management, file I/O, and error
+reporting.
+
+#### Metal
+Is the low level hardware abtraction layer which talks directly to the M3 GPU
+driver. It contains MTLDevice which represents the M3 GPU.
+Metals native API is written in Objective-C and Metal therefor directly depends
+on Foundation types.
+
+#### MetalKit
+This is an optional layer built on top of Metal and provides graphics utils
+I think. So why is ggml using it?
